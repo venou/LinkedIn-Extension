@@ -227,10 +227,42 @@ async function handleFeedEngagement(likeCount, commentCount) {
   }
 }
 
+// Helper to wait for comment confirmation
+function waitForCommentConfirmation(post) {
+  return new Promise((resolve) => {
+    const observer = new MutationObserver(() => {
+      // Check for various indicators that comment was posted
+      const commentConfirmation = post.querySelector(
+        ".comments-post-message, .feed-shared-comment"
+      );
+      if (
+        commentConfirmation &&
+        commentConfirmation.textContent.includes("CFBR")
+      ) {
+        observer.disconnect();
+        resolve(true);
+      }
+    });
+
+    observer.observe(post, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+
+    // Timeout after 5 seconds
+    setTimeout(() => {
+      observer.disconnect();
+      resolve(false);
+    }, 5000);
+  });
+}
+
 // Feed engagement function (injected into page)
 async function engageWithFeed(targetLikes, targetComments) {
   let liked = 0;
   let commented = 0;
+  const engagedPosts = new Set(); // Track posts we've already engaged with
 
   // Helper to send progress updates
   function sendProgress() {
@@ -255,19 +287,241 @@ async function engageWithFeed(targetLikes, targetComments) {
     await delay(1500, 2500);
   }
 
+  // Check if we've reached targets
+  function shouldContinue() {
+    return liked < targetLikes || commented < targetComments;
+  }
+
+  // Get unique identifier for a post
+  function getPostIdentifier(post) {
+    const link =
+      post.querySelector("a[data-id]")?.href ||
+      post.querySelector(".update-components-actor__meta-link")?.href ||
+      post.querySelector('a[data-control-name="actor"]')?.href;
+
+    if (link) return link;
+
+    const text = post.textContent.substring(0, 100);
+    let hash = 0;
+    for (let i = 0; i < text.length; i++) {
+      hash = (hash << 5) - hash + text.charCodeAt(i);
+      hash = hash & hash;
+    }
+    return `post_${Math.abs(hash)}`;
+  }
+
+  // Improved comment posting function
+  async function postComment(post) {
+    try {
+      // Find and click the comment button to open comment box
+      const commentBtn = post.querySelector(
+        'button[aria-label*="Comment"], ' +
+          'button[data-control-name*="comment"], ' +
+          "button.comments-comment-box__submit-button, " +
+          ".comment-button"
+      );
+
+      if (!commentBtn) {
+        console.log("Comment button not found");
+        return false;
+      }
+
+      // Click to open comment section
+      commentBtn.click();
+      await delay(1500, 2500);
+
+      // Look for the comment input field - LinkedIn has multiple possible selectors
+      let commentInput = post.querySelector(
+        '.ql-editor[contenteditable="true"], ' +
+          '.comments-comment-box__editor[contenteditable="true"], ' +
+          ".comment-texteditor__contenteditable, " +
+          ".comments-comment-box__editor-content, " +
+          'div[contenteditable="true"].ql-editor, ' +
+          'div[role="textbox"][contenteditable="true"]'
+      );
+
+      // If not found in post, try document level
+      if (!commentInput) {
+        commentInput = document.querySelector(
+          '.ql-editor[contenteditable="true"], ' +
+            '.comments-comment-box__editor[contenteditable="true"], ' +
+            ".comment-texteditor__contenteditable"
+        );
+      }
+
+      if (!commentInput) {
+        console.log("Comment input not found");
+        // Try to close comment section
+        const cancelBtn = post.querySelector(
+          'button[aria-label="Cancel"], button[data-control-name="cancel"]'
+        );
+        if (cancelBtn) cancelBtn.click();
+        return false;
+      }
+
+      // Focus and clear the input
+      commentInput.focus();
+      await delay(500, 1000);
+
+      // Clear any existing text
+      commentInput.textContent = "";
+
+      // Type the comment - multiple methods to ensure it works
+      const commentText = "Great post! 👍";
+
+      // Method 1: Direct textContent
+      commentInput.textContent = commentText;
+
+      // Method 2: Dispatch input events
+      commentInput.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+        })
+      );
+
+      // Method 3: Key events
+      commentInput.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "a", bubbles: true })
+      );
+      commentInput.dispatchEvent(
+        new KeyboardEvent("keyup", { key: "a", bubbles: true })
+      );
+
+      await delay(1000, 1500);
+
+      // Look for the post/submit button
+      let postButton = post.querySelector(
+        "button.comments-comment-box__submit-button, " +
+          'button[data-control-name="submit_comment"], ' +
+          'button[aria-label*="Post"], ' +
+          "button.artdeco-button--primary"
+      );
+
+      // If not found in post, try document level
+      if (!postButton || postButton.disabled) {
+        postButton = document.querySelector(
+          "button.comments-comment-box__submit-button:not([disabled]), " +
+            'button[data-control-name="submit_comment"]:not([disabled]), ' +
+            'button[aria-label*="Post"]:not([disabled])'
+        );
+      }
+
+      if (!postButton || postButton.disabled) {
+        console.log("Post button not found or disabled");
+        // Check if comment is too short or invalid
+        if (commentInput.textContent.length < 1) {
+          console.log("Comment text was not inserted properly");
+        }
+
+        // Cancel and close
+        const cancelBtn =
+          post.querySelector(
+            'button[aria-label="Cancel"], button[data-control-name="cancel"]'
+          ) ||
+          document.querySelector(
+            'button[aria-label="Cancel"], button[data-control-name="cancel"]'
+          );
+        if (cancelBtn) cancelBtn.click();
+        await delay(1000, 2000);
+        return false;
+      }
+
+      // Click the post button
+      postButton.click();
+      console.log("Clicked post button");
+      await delay(2000, 3000);
+
+      // Verify comment was posted by looking for it in the comments
+      const commentPosted = await verifyCommentPosted(post, commentText);
+
+      if (commentPosted) {
+        console.log("Comment verified as posted");
+        return true;
+      } else {
+        console.log("Comment may not have been posted");
+        return false;
+      }
+    } catch (error) {
+      console.log("Error posting comment:", error);
+      // Clean up on error
+      try {
+        const cancelBtn =
+          post.querySelector(
+            'button[aria-label="Cancel"], button[data-control-name="cancel"]'
+          ) ||
+          document.querySelector(
+            'button[aria-label="Cancel"], button[data-control-name="cancel"]'
+          );
+        if (cancelBtn) cancelBtn.click();
+      } catch (cleanupError) {
+        console.log("Cleanup error:", cleanupError);
+      }
+      return false;
+    }
+  }
+
+  // Verify comment was actually posted
+  async function verifyCommentPosted(post, commentText) {
+    return new Promise((resolve) => {
+      const timeout = setTimeout(() => resolve(false), 5000);
+
+      const observer = new MutationObserver(() => {
+        // Look for our comment in the post's comments section
+        const comments = post.querySelectorAll(
+          ".comments-comment-item, .feed-shared-comment"
+        );
+        for (const comment of comments) {
+          const text = comment.textContent || "";
+          if (
+            text.includes(commentText) ||
+            text.includes("Great post") ||
+            text.includes("👍")
+          ) {
+            observer.disconnect();
+            clearTimeout(timeout);
+            resolve(true);
+            return;
+          }
+        }
+      });
+
+      observer.observe(post, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    });
+  }
+
   // Main engagement loop
-  while (liked < targetLikes || commented < targetComments) {
-    const posts = document.querySelectorAll(".feed-shared-update-v2");
+  while (shouldContinue()) {
+    // Get all visible posts
+    const posts = Array.from(
+      document.querySelectorAll(".feed-shared-update-v2")
+    ).filter((post) => {
+      return post.offsetParent !== null; // Only visible posts
+    });
 
     if (posts.length === 0) {
       await scrollAndWait();
       continue;
     }
 
+    let newPostsFound = false;
+
     for (const post of posts) {
-      if (liked >= targetLikes && commented >= targetComments) {
-        break;
+      // Get post identifier
+      const postId = getPostIdentifier(post);
+
+      // Skip if we've already engaged with this post
+      if (engagedPosts.has(postId)) {
+        continue;
       }
+
+      newPostsFound = true;
+      engagedPosts.add(postId);
 
       // Scroll post into view
       post.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -276,13 +530,18 @@ async function engageWithFeed(targetLikes, targetComments) {
       // Try to like
       if (liked < targetLikes) {
         const likeBtn = post.querySelector(
-          'button[aria-label*="React"][aria-pressed="false"]'
+          'button[aria-label*="Like"][aria-pressed="false"], ' +
+            'button[aria-label*="React"][aria-pressed="false"], ' +
+            'button.react-button[aria-pressed="false"], ' +
+            'button[data-control-name*="like"]'
         );
-        if (likeBtn) {
+
+        if (likeBtn && likeBtn.getAttribute("aria-pressed") === "false") {
           try {
             likeBtn.click();
             liked++;
             sendProgress();
+            console.log(`Liked post ${liked}/${targetLikes}`);
             await delay(2000, 4000);
           } catch (e) {
             console.log("Could not like post:", e);
@@ -292,53 +551,39 @@ async function engageWithFeed(targetLikes, targetComments) {
 
       // Try to comment
       if (commented < targetComments) {
-        try {
-          // Click comment button to expand
-          const commentBtn = post.querySelector(
-            'button[aria-label*="Comment"]'
-          );
-          if (commentBtn) {
-            commentBtn.click();
-            await delay(1500, 2500);
-
-            // Find comment box
-            const commentBox = post.querySelector(
-              '.ql-editor[contenteditable="true"]'
-            );
-            if (commentBox) {
-              commentBox.focus();
-              await delay(500, 1000);
-
-              // Type comment
-              commentBox.textContent = "CFBR";
-              await delay(1000, 1500);
-
-              // Find and click post button
-              const postBtn = post.querySelector(
-                'button.comments-comment-box__submit-button[type="submit"]'
-              );
-              if (postBtn && !postBtn.disabled) {
-                postBtn.click();
-                commented++;
-                sendProgress();
-                await delay(3000, 5000);
-              }
-            }
-          }
-        } catch (e) {
-          console.log("Could not comment on post:", e);
+        const commentSuccessful = await postComment(post);
+        if (commentSuccessful) {
+          commented++;
+          sendProgress();
+          console.log(`Commented on post ${commented}/${targetComments}`);
         }
+
+        // Wait after comment attempt
+        await delay(3000, 5000);
+      }
+
+      // Check if we've reached targets
+      if (!shouldContinue()) {
+        break;
       }
 
       await delay(2000, 3000);
     }
 
-    // Scroll to load more posts
-    if (liked < targetLikes || commented < targetComments) {
-      await scrollAndWait();
+    // Scroll to load more posts only if we need more engagement
+    if (shouldContinue()) {
+      if (newPostsFound) {
+        await scrollAndWait();
+        await delay(1000, 2000);
+      } else {
+        // If no new posts found, scroll further
+        window.scrollBy(0, 1500);
+        await delay(2000, 3000);
+      }
     }
   }
 
+  console.log(`Engagement complete: Liked ${liked}, Commented ${commented}`);
   return { liked, commented };
 }
 
